@@ -2,8 +2,11 @@
 # EC2 user data: installs, updates and starts the Minecraft server.
 #
 # Runs as root on EVERY boot (cloud-init `scripts-user always`, see infra/server.ts), so it
-# must stay idempotent. Deploying a change to this file stops the instance, swaps the user
-# data and starts it again: the world on disk is kept and the new settings are applied.
+# must stay idempotent. Deploying a change to this file stops the instance and swaps the
+# user data; the next boot applies it and the world on disk is kept.
+#
+# Avoid pipelines whose reader exits early (grep -m1, head): the writer gets SIGPIPE, and
+# with `pipefail` that aborts the script.
 set -euxo pipefail
 
 # --- Minecraft version -------------------------------------------------------------------
@@ -20,11 +23,31 @@ BACKUP_DIR="${BACKUP_DIR:-/opt/minecraft/backups}"
 BACKUPS_TO_KEEP=3
 SERVICE_FILE="${SERVICE_FILE:-/etc/systemd/system/minecraft.service}"
 
+# Safety net: if any step fails, still start the server with the jar that's already
+# installed. A failed update never replaces the jar or touches the world, so this is safe,
+# and it means a bad boot doesn't leave the instance up with no server. The script still
+# exits non-zero, so `cloud-init status` reports the failure.
+start_existing_server() {
+  local status=$?
+  if [ "$status" -ne 0 ] && [ -f "$SERVER_DIR/server.jar" ] && [ -f "$SERVICE_FILE" ]; then
+    echo "Setup failed (exit $status); starting the server with the existing jar" >&2
+    systemctl daemon-reload || true
+    systemctl start minecraft || true
+  fi
+}
+trap start_existing_server EXIT
+
 # Make sure the server isn't running while its files change.
 systemctl stop minecraft 2>/dev/null || true
 
 dnf install -y "$JAVA_PACKAGE"
-JAVA_BIN="$(rpm -ql "$JAVA_PACKAGE" | grep -m1 '/bin/java$')"
+# awk reads rpm's whole output. An early exit (like `grep -m1`) can kill rpm with SIGPIPE,
+# which `pipefail` turns into a failure of the whole script.
+JAVA_BIN="$(rpm -ql "$JAVA_PACKAGE" | awk '/\/bin\/java$/ && !found { print; found = 1 }')"
+if [ -z "$JAVA_BIN" ]; then
+  echo "No java binary found in $JAVA_PACKAGE" >&2
+  exit 1
+fi
 
 mkdir -p "$SERVER_DIR" "$BACKUP_DIR"
 
